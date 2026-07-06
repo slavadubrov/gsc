@@ -1,0 +1,25 @@
+# Google OAuth token (DO NOT COMMIT)
+google_token.json
+
+# OAuth session state (temporary)
+.gsc_*.json
+
+# Site config (project-local, may contain personal URLs)
+gsc-site
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
