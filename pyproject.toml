@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gsc-cli"
+version = "0.1.0"
+description = "A command-line client for Google Search Console"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+  "defusedxml>=0.7.1",
+  "google-api-python-client>=2.0.0",
+  "google-auth-httplib2>=0.2.0",
+  "google-auth-oauthlib>=1.0.0",
+]
+
+[project.scripts]
+gsc = "gsc:main"
+gsc-auth = "scripts.auth:main"
+
+[dependency-groups]
+dev = ["ruff>=0.6.0"]
+
+[tool.setuptools]
+py-modules = ["gsc", "gsc_storage"]
+
+[tool.setuptools.packages.find]
+include = ["scripts"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
