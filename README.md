@@ -1,111 +1,110 @@
 # gsc — Google Search Console CLI
 
-A command-line tool for managing Google Search Console: sitemaps, URL inspection, and search analytics — all from the terminal.
+`gsc` manages Search Console sitemaps, URL inspection, and search analytics from a terminal. It is a local, single-user tool: its OAuth token grants access to the Search Console properties that you authorize.
 
-## Quick Start
+## Install
 
-### 1. Install
+Python 3.10+ is required. The recommended workflow uses [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/slavadubrov/gsc.git
 cd gsc
-pip install -r requirements.txt
+uv sync --group dev
 ```
 
-### 2. Authenticate
-
-You need a Google Cloud OAuth2 client. The simplest approach:
+Run commands through the managed environment:
 
 ```bash
-python scripts/auth.py --client-id YOUR_CLIENT_ID.apps.googleusercontent.com --client-secret GOCSPX-YOUR_SECRET --auth-url
+uv run gsc --help
+uv run gsc-auth --help
 ```
 
-This prints a URL. Open it in your browser, approve the consent screen, then paste the `localhost:1/?code=...` redirect URL back:
+For a conventional `pip` installation that creates the same `gsc` and `gsc-auth` commands, run `python -m pip install -e .`.
+
+## Authenticate
+
+1. In Google Cloud, enable the Search Console API and create a **Desktop app** OAuth client. Download its JSON file.
+2. Generate an authorization URL. Keep the terminal open and do not commit the downloaded JSON or generated token.
+
+   ```bash
+   uv run gsc-auth --client-secret ~/Downloads/client_secret.json --auth-url
+   ```
+
+3. Open the printed URL, approve the consent screen, and paste the complete `http://localhost:1/?code=...&state=...` URL back to the helper:
+
+   ```bash
+   uv run gsc-auth --client-secret ~/Downloads/client_secret.json \
+     --auth-response 'http://localhost:1/?code=...&state=...'
+   ```
+
+The token is saved to `./google_token.json` with owner-only permissions on POSIX systems. To store it elsewhere, set `GSC_TOKEN_PATH` before either command.
+
+The helper requests the read/write `webmasters` scope because sitemap submission and deletion require it. Google documents the Search Console scopes and the OAuth flow in its [authorization guide](https://developers.google.com/webmaster-tools/v1/how-tos/authorizing) and [desktop-app OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
+
+## Select a property
+
+The CLI never guesses which Search Console property to use. Save a project-local default:
 
 ```bash
-python scripts/auth.py --auth-code "http://localhost:1/?code=..."
+uv run gsc set-site https://your-site.com/
 ```
 
-The token is saved to `./google_token.json`. Set `GSC_TOKEN_PATH` if you prefer a different location.
-
-**Alternative:** Download `client_secret.json` from [Google Cloud Console](https://console.cloud.google.com/apis/credentials) and run:
+Or pass `--site` for an individual command. URL-prefix properties must be absolute HTTP(S) URLs; domain properties use `sc-domain:example.com`.
 
 ```bash
-python scripts/auth.py --client-secret ~/Downloads/client_secret.json --auth-url
-# ... approve in browser, then:
-python scripts/auth.py --auth-code "http://localhost:1/?code=..."
-```
-
-### 3. Set your site
-
-```bash
-python gsc.py set-site https://your-site.com/
-```
-
-### 4. Use it
-
-```bash
-python gsc.py sitemap list
-python gsc.py queries
-python gsc.py index check https://your-site.com/some-page/
+uv run gsc sitemap list --site https://your-site.com/
 ```
 
 ## Commands
 
-### Sites
-
 ```bash
-gsc sites              # List all sites in your Search Console
-gsc set-site <url>     # Set default site for this project directory
+# Properties
+uv run gsc sites
+uv run gsc set-site https://your-site.com/
+
+# Sitemaps
+uv run gsc sitemap list
+uv run gsc sitemap submit https://your-site.com/sitemap.xml
+uv run gsc sitemap delete https://your-site.com/sitemap.xml
+uv run gsc sitemap status https://your-site.com/sitemap.xml
+
+# URL inspection
+uv run gsc index check https://your-site.com/some-page/
+uv run gsc index bulk --sitemap https://your-site.com/sitemap.xml
+uv run gsc index bulk --max-urls 500
+
+# Search analytics
+uv run gsc queries --limit 20
+uv run gsc pages --limit 20
+uv run gsc countries --limit 20
+uv run gsc devices --limit 20
+uv run gsc analytics --dimensions query --start 2026-01-01 --end 2026-06-30 --limit 50
+uv run gsc analytics --dimensions page --json
 ```
 
-### Sitemaps
-
-```bash
-gsc sitemap list                     # List submitted sitemaps
-gsc sitemap submit <sitemap-url>     # Submit a new sitemap
-gsc sitemap delete <sitemap-url>     # Remove a sitemap
-gsc sitemap status <sitemap-url>     # Get detailed status (warnings, errors, indexed count)
-```
-
-### Index Inspection
-
-```bash
-gsc index check <url>                # Full inspection: indexing status, canonical, mobile, rich results
-gsc index bulk                       # Check all URLs from all registered sitemaps
-gsc index bulk --sitemap <url>       # Check all URLs from a specific sitemap
-```
-
-### Search Analytics
-
-```bash
-gsc queries [--limit 20]             # Top search queries
-gsc pages [--limit 20]               # Top pages
-gsc countries                        # Traffic by country
-gsc devices                          # Desktop vs mobile
-gsc analytics --dimensions query --start 2026-01-01 --end 2026-06-30 --limit 50
-gsc analytics --dimensions page --json  # JSON output for scripting
-```
-
-All analytics commands default to the last 28 days.
+Analytics defaults to the most recent available 28-day window.
 
 ## Configuration
 
-The CLI resolves settings in this order (first match wins):
+Settings resolve in this order (first configured value wins):
 
-| Setting | 1. CLI flag | 2. Env var | 3. Local file | 4. API |
-|---------|------------|------------|---------------|--------|
+| Setting | CLI flag | Environment variable | Local file | User config file |
+| --- | --- | --- | --- | --- |
 | Token path | `--token` | `GSC_TOKEN_PATH` | `./google_token.json` | `~/.config/gsc/google_token.json` |
-| Site URL | `--site` | `GSC_SITE` | `./gsc-site` | First site from API |
+| Site URL | `--site` | `GSC_SITE` | `./gsc-site` | — |
 
-## Scopes Required
+`google_token.json`, temporary OAuth state, and `gsc-site` are ignored by Git. Treat the token as a password: do not send it in chat, include it in backups without encryption, or run the CLI from an untrusted project directory.
 
-The tool needs these OAuth scopes:
+## Bulk sitemap safety
 
-| Scope | Purpose |
-|-------|---------|
-| `https://www.googleapis.com/auth/webmasters` | Sitemap submit/delete |
-| `https://www.googleapis.com/auth/webmasters.readonly` | Analytics, index inspection |
+`gsc index bulk` only fetches public HTTP(S) sitemap documents. It rejects private or loopback destinations and unsafe redirects, uses a defensive XML parser, and limits each run to a maximum sitemap nesting depth, document count, response size, and URL count. The default inspection limit is 1,000 URLs; `--max-urls` can raise it up to 10,000.
+
+## Development
+
+```bash
+uv run ruff check .
+uv run python -m unittest discover -s tests -v
+```
 
 ## License
 

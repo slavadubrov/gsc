@@ -1,5 +1,6 @@
 # Google OAuth token (DO NOT COMMIT)
 google_token.json
+client_secret*.json
 
 # OAuth session state (temporary)
 .gsc_*.json
@@ -12,6 +13,10 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.ruff_cache/
+*.egg-info/
+.coverage
+coverage.xml
 
 # IDE
 .idea/

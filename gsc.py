@@ -40,37 +40,124 @@ Configuration:
     1. --site flag (per-command)
     2. GSC_SITE environment variable
     3. ./gsc-site (project-local file containing the URL)
-    4. First site discovered via the Search Console API
+
+  The CLI never guesses a property; configure a default or pass --site.
 """
 
 import argparse
+import ipaddress
 import json
 import os
+import socket
 import sys
 import time
-import warnings
 from datetime import datetime, timedelta
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from urllib.parse import urlparse
-from xml.etree import ElementTree
+from urllib.parse import urljoin, urlparse
 
-# Suppress verbose Google library warnings
-warnings.filterwarnings("ignore")
-os.environ["GOOGLE_API_CLIENT_VERBOSE"] = "error"
+from defusedxml import ElementTree
+
+from gsc_storage import write_private_json
+
+os.environ.setdefault("GOOGLE_API_CLIENT_VERBOSE", "error")
+
+MAX_SITEMAP_BYTES = 5 * 1024 * 1024
+MAX_SITEMAP_DOCUMENTS = 50
+MAX_SITEMAP_DEPTH = 3
+MAX_SITEMAP_REDIRECTS = 3
+MAX_INSPECTION_URLS = 10_000
+DEFAULT_INSPECTION_URLS = 1_000
+
+
+class SitemapError(RuntimeError):
+    """Raised when an untrusted sitemap cannot be fetched or parsed safely."""
+
+
+def _display(value):
+    """Keep untrusted remote values from controlling the user's terminal."""
+    return "".join(
+        character if character.isprintable() else f"\\x{ord(character):02x}"
+        for character in str(value)
+    )
+
+
+def _validate_site(value):
+    """Validate a Search Console URL-prefix or domain property."""
+    site = value.strip()
+    if site.startswith("sc-domain:"):
+        domain = site.removeprefix("sc-domain:")
+        if domain and "/" not in domain and "@" not in domain:
+            return site
+        raise ValueError("domain properties must use sc-domain:example.com")
+
+    parsed = urlparse(site)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("site must be an http(s) URL-prefix or sc-domain property")
+    return site if parsed.path else f"{site}/"
+
+
+def _site_argument(value):
+    try:
+        return _validate_site(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _http_url_argument(value):
+    url = value.strip()
+    parsed = urlparse(url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+    ):
+        raise argparse.ArgumentTypeError(
+            "URL must be an absolute http(s) URL without credentials or a fragment"
+        )
+    return url
+
+
+def _date_argument(value):
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("date must use YYYY-MM-DD") from error
+    return value
+
+
+def _bulk_limit_argument(value):
+    try:
+        limit = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("limit must be a positive integer") from error
+    if not 1 <= limit <= MAX_INSPECTION_URLS:
+        raise argparse.ArgumentTypeError(
+            f"limit must be between 1 and {MAX_INSPECTION_URLS:,}"
+        )
+    return limit
 
 
 def _resolve_token_path():
     """Find the Google OAuth2 token file."""
-    # 1. CLI flag (set later via args.token, checked early)
-    # 2. Environment variable
+    # 1. Environment variable
     env_path = os.environ.get("GSC_TOKEN_PATH")
-    if env_path and Path(env_path).exists():
-        return Path(env_path)
-    # 3. Project-local
+    if env_path:
+        return Path(env_path).expanduser()
+    # 2. Project-local
     local = Path.cwd() / "google_token.json"
     if local.exists():
         return local
-    # 4. XDG config
+    # 3. XDG config
     xdg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     config = xdg / "gsc" / "google_token.json"
     if config.exists():
@@ -93,16 +180,17 @@ def _resolve_site():
 
 
 def _save_site(url):
+    url = _validate_site(url)
     local = Path.cwd() / "gsc-site"
-    local.write_text(url.strip())
-    print(f"Default site: {url.strip()}  (saved to {local})")
+    local.write_text(url, encoding="utf-8")
+    print(f"Default site: {_display(url)}  (saved to {local})")
 
 
 def _get_creds(token_path=None):
-    from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
 
-    path = Path(token_path) if token_path else _resolve_token_path()
+    path = Path(token_path).expanduser() if token_path else _resolve_token_path()
     if not path or not path.exists():
         print("ERROR: No Google token found.", file=sys.stderr)
         print("  Set GSC_TOKEN_PATH or put google_token.json in the project root.")
@@ -112,16 +200,18 @@ def _get_creds(token_path=None):
     creds = Credentials.from_authorized_user_file(str(path))
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        path.write_text(json.dumps(json.loads(creds.to_json()), indent=2))
+        write_private_json(path, json.loads(creds.to_json()))
     return creds
 
 
 def _get_service(token_path=None):
     from googleapiclient.discovery import build
+
     return build("searchconsole", "v1", credentials=_get_creds(token_path))
 
 
 # ── SITEMAP ────────────────────────────────────────────────────
+
 
 def cmd_sitemap_list(args):
     site = _require_site(args)
@@ -212,9 +302,7 @@ def cmd_index_check(args):
     service = _get_service(args.token)
     body = {"inspectionUrl": args.url, "siteUrl": site}
     try:
-        inspection = (
-            service.urlInspection().index().inspect(body=body).execute()
-        )
+        inspection = service.urlInspection().index().inspect(body=body).execute()
         idx = inspection.get("inspectionResult", {})
         index_status = idx.get("indexStatusResult", {})
         mobile = idx.get("mobileUsabilityResult", {})
@@ -224,8 +312,10 @@ def cmd_index_check(args):
         verdict = index_status.get("verdict", "")
 
         print(f"URL:            {args.url}")
-        print(f"Indexing:       {_COVERAGE_EMOJI.get(coverage, '❓')} {coverage}"
-              + (f" ({verdict})" if verdict and verdict != "PASS" else ""))
+        print(
+            f"Indexing:       {_COVERAGE_EMOJI.get(coverage, '❓')} {coverage}"
+            + (f" ({verdict})" if verdict and verdict != "PASS" else "")
+        )
         print(f"Last crawl:     {index_status.get('lastCrawlTime', 'never')}")
         print(f"Robots.txt:     {index_status.get('robotsTxtState', '?')}")
         print(f"User canonical: {index_status.get('userCanonical') or '(none)'}")
@@ -240,7 +330,7 @@ def cmd_index_check(args):
             for issue in issues:
                 print(f"  - {issue.get('rule', '?')}")
         else:
-            print(f"Mobile usability: ✓")
+            print("Mobile usability: ✓")
 
         rich_verdict = rich.get("verdict", "")
         if rich_verdict and rich_verdict != "UNKNOWN":
@@ -259,7 +349,7 @@ def cmd_index_check(args):
 def cmd_index_bulk(args):
     site = _require_site(args)
     service = _get_service(args.token)
-    urls = _collect_urls(args, site, service)
+    urls = _collect_urls(args, site, service, max_urls=args.max_urls)
 
     if not urls:
         print("No URLs found to check.")
@@ -271,9 +361,7 @@ def cmd_index_bulk(args):
     for i, url in enumerate(urls):
         try:
             body = {"inspectionUrl": url, "siteUrl": site}
-            result = (
-                service.urlInspection().index().inspect(body=body).execute()
-            )
+            result = service.urlInspection().index().inspect(body=body).execute()
             coverage = (
                 result.get("inspectionResult", {})
                 .get("indexStatusResult", {})
@@ -303,52 +391,221 @@ def cmd_index_bulk(args):
             print(f"  {url}: {err}")
 
 
-def _collect_urls(args, site, service):
+def _collect_urls(args, site, service, *, max_urls):
     """Gather URLs from sitemaps for bulk checking."""
     if args.sitemap:
-        return _parse_sitemap_urls(args.sitemap)
+        return _parse_sitemap_urls(args.sitemap, max_urls=max_urls)
+
     # Collect from all sitemaps registered in Search Console
     result = service.sitemaps().list(siteUrl=site).execute()
     all_urls = []
     for sm in result.get("sitemap", []):
+        if len(all_urls) >= max_urls:
+            break
         path = sm.get("path", "")
         if path:
             try:
-                all_urls.extend(_parse_sitemap_urls(path))
-            except Exception:
-                pass
-    return all_urls
+                all_urls.extend(
+                    _parse_sitemap_urls(path, max_urls=max_urls - len(all_urls))
+                )
+            except SitemapError as error:
+                print(
+                    f"WARNING: Skipped sitemap {_display(path)}: {error}",
+                    file=sys.stderr,
+                )
+    return list(dict.fromkeys(all_urls))[:max_urls]
 
 
-def _parse_sitemap_urls(sitemap_url):
-    """Extract URLs from a sitemap (handles sitemap index recursion)."""
-    import urllib.request
-    urls = []
-    resp = urllib.request.urlopen(sitemap_url, timeout=30)
-    data = resp.read()
-    root = ElementTree.fromstring(data)
+def _resolve_public_sitemap_url(url):
+    """Validate a sitemap URL and resolve it once to a public IP address."""
+    parsed = urlparse(url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+    ):
+        raise SitemapError(
+            "sitemap URL must be an absolute http(s) URL without credentials"
+        )
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addresses = socket.getaddrinfo(
+            parsed.hostname,
+            port,
+            type=socket.SOCK_STREAM,
+        )
+    except socket.gaierror as error:
+        raise SitemapError(f"could not resolve sitemap host: {error}") from error
+
+    for address in addresses:
+        host = address[4][0]
+        if ipaddress.ip_address(host).is_global:
+            return parsed, host
+    raise SitemapError("sitemap URL resolves to a non-public address")
+
+
+def _assert_safe_sitemap_url(url):
+    """Reject any sitemap URL that does not resolve to a public destination."""
+    _resolve_public_sitemap_url(url)
+
+
+class _PinnedHTTPConnection(HTTPConnection):
+    """Connect to the inspected IP while retaining the original HTTP host."""
+
+    def __init__(self, host, port, *, resolved_host, timeout):
+        super().__init__(host, port=port, timeout=timeout)
+        self._resolved_host = resolved_host
+
+    def connect(self):
+        self.sock = socket.create_connection(
+            (self._resolved_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+
+
+class _PinnedHTTPSConnection(HTTPSConnection):
+    """Pin the TCP destination while preserving TLS hostname verification."""
+
+    def __init__(self, host, port, *, resolved_host, timeout):
+        super().__init__(host, port=port, timeout=timeout)
+        self._resolved_host = resolved_host
+
+    def connect(self):
+        sock = socket.create_connection(
+            (self._resolved_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _open_pinned_connection(parsed, resolved_host):
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    connection_class = (
+        _PinnedHTTPSConnection if parsed.scheme == "https" else _PinnedHTTPConnection
+    )
+    return connection_class(
+        parsed.hostname,
+        port,
+        resolved_host=resolved_host,
+        timeout=30,
+    )
+
+
+def _fetch_sitemap(url):
+    """Fetch a sitemap through an IP-pinned HTTP(S) connection."""
+    current_url = url
+    for _ in range(MAX_SITEMAP_REDIRECTS + 1):
+        parsed, resolved_host = _resolve_public_sitemap_url(current_url)
+        request_target = parsed.path or "/"
+        if parsed.query:
+            request_target = f"{request_target}?{parsed.query}"
+        connection = _open_pinned_connection(parsed, resolved_host)
+        try:
+            connection.request(
+                "GET",
+                request_target,
+                headers={
+                    "Host": parsed.netloc,
+                    "User-Agent": "gsc/0.1 sitemap fetcher",
+                },
+            )
+            response = connection.getresponse()
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.getheader("Location")
+                if not location:
+                    raise SitemapError("sitemap redirect did not provide a destination")
+                current_url = urljoin(current_url, location)
+                continue
+            if response.status < 200 or response.status >= 300:
+                raise SitemapError(
+                    f"sitemap request failed with HTTP {response.status}"
+                )
+            data = response.read(MAX_SITEMAP_BYTES + 1)
+        except (HTTPException, OSError) as error:
+            raise SitemapError(f"could not fetch sitemap: {error}") from error
+        finally:
+            connection.close()
+
+        if len(data) > MAX_SITEMAP_BYTES:
+            raise SitemapError(
+                f"sitemap exceeds the {MAX_SITEMAP_BYTES // 1024 // 1024} MiB limit"
+            )
+        return data
+    raise SitemapError(f"sitemap redirect limit exceeded ({MAX_SITEMAP_REDIRECTS})")
+
+
+def _parse_sitemap_urls(sitemap_url, *, max_urls):
+    """Extract bounded URLs from a sitemap while following safe sitemap indexes."""
+    return _parse_sitemap_urls_inner(
+        sitemap_url,
+        max_urls=max_urls,
+        visited=set(),
+        depth=0,
+    )
+
+
+def _parse_sitemap_urls_inner(sitemap_url, *, max_urls, visited, depth):
+    if depth > MAX_SITEMAP_DEPTH:
+        raise SitemapError(
+            f"sitemap nesting exceeds the depth limit ({MAX_SITEMAP_DEPTH})"
+        )
+    if sitemap_url in visited:
+        return []
+    if len(visited) >= MAX_SITEMAP_DOCUMENTS:
+        raise SitemapError(
+            f"sitemap index exceeds the document limit ({MAX_SITEMAP_DOCUMENTS})"
+        )
+
+    visited.add(sitemap_url)
+    try:
+        root = ElementTree.fromstring(_fetch_sitemap(sitemap_url))
+    except ElementTree.ParseError as error:
+        raise SitemapError(f"invalid sitemap XML: {error}") from error
+
     ns_sm = "http://www.sitemaps.org/schemas/sitemap/0.9"
 
     # Check if it's a sitemap index (contains <sitemap> elements)
     sitemap_entries = root.findall(f"{{{ns_sm}}}sitemap")
     if sitemap_entries:
+        urls = []
         for entry in sitemap_entries:
             loc = entry.find(f"{{{ns_sm}}}loc")
             if loc is not None and loc.text:
-                try:
-                    urls.extend(_parse_sitemap_urls(loc.text.strip()))
-                except Exception:
-                    pass
-    else:
-        # Regular sitemap
-        for url_el in root.findall(f"{{{ns_sm}}}url"):
-            loc = url_el.find(f"{{{ns_sm}}}loc")
-            if loc is not None and loc.text:
-                urls.append(loc.text.strip())
+                urls.extend(
+                    _parse_sitemap_urls_inner(
+                        loc.text.strip(),
+                        max_urls=max_urls - len(urls),
+                        visited=visited,
+                        depth=depth + 1,
+                    )
+                )
+                if len(urls) >= max_urls:
+                    return urls[:max_urls]
+        return urls
+
+    urls = []
+    for url_el in root.findall(f"{{{ns_sm}}}url"):
+        loc = url_el.find(f"{{{ns_sm}}}loc")
+        if loc is not None and loc.text:
+            try:
+                urls.append(_http_url_argument(loc.text.strip()))
+            except argparse.ArgumentTypeError:
+                print(
+                    f"WARNING: Skipped invalid sitemap URL {_display(loc.text)}",
+                    file=sys.stderr,
+                )
+        if len(urls) >= max_urls:
+            break
     return urls
 
 
 # ── ANALYTICS ──────────────────────────────────────────────────
+
 
 def _analytics_default_dates():
     end = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
@@ -362,6 +619,9 @@ def cmd_analytics(args):
 
     start = args.start or _analytics_default_dates()[0]
     end = args.end or _analytics_default_dates()[1]
+    if start > end:
+        print("ERROR: --start must be on or before --end.", file=sys.stderr)
+        sys.exit(2)
 
     body = {
         "startDate": start,
@@ -392,7 +652,7 @@ def cmd_analytics(args):
     print(f"{'Key':<45} {'Clicks':>8} {'Impr':>8} {'CTR':>8} {'Pos':>7}")
     print("-" * 80)
     for row in rows:
-        key = row.get("keys", ["(total)"])[0]
+        key = _display(row.get("keys", ["(total)"])[0])
         clicks = row.get("clicks", 0)
         impressions = row.get("impressions", 0)
         ctr = row.get("ctr", 0) * 100
@@ -411,6 +671,7 @@ def cmd_shortcut(args, dimension):
 
 # ── SITES ──────────────────────────────────────────────────────
 
+
 def cmd_sites(args):
     service = _get_service(args.token)
     result = service.sites().list().execute()
@@ -428,24 +689,20 @@ def cmd_set_site(args):
 
 # ── HELPERS ────────────────────────────────────────────────────
 
+
 def _require_site(args):
-    """Resolve site URL: flag > env > local file > auto-detect from API."""
+    """Resolve site URL: flag > environment > local file."""
     site = args.site or _resolve_site()
     if site:
-        return site
-    # Auto-detect from API
-    try:
-        service = _get_service(args.token)
-        result = service.sites().list().execute()
-        entries = result.get("siteEntry", [])
-        if entries:
-            return entries[0]["siteUrl"]
-    except Exception:
-        pass
+        try:
+            return _validate_site(site)
+        except ValueError as error:
+            print(f"ERROR: Invalid site configuration: {error}", file=sys.stderr)
+            sys.exit(2)
 
     print("ERROR: No site specified.", file=sys.stderr)
-    print("  Use --site <url>, set GSC_SITE env var, or run 'gsc set-site <url>'")
-    sys.exit(1)
+    print("  Use --site <url>, set GSC_SITE, or run 'gsc set-site <url>'.")
+    sys.exit(2)
 
 
 def main():
@@ -455,10 +712,12 @@ def main():
     )
     parser.add_argument(
         "--token",
+        type=Path,
         help="Path to Google OAuth2 token JSON file",
     )
     parser.add_argument(
         "--site",
+        type=_site_argument,
         help="Site URL (overrides default; can also be used per-subcommand)",
     )
 
@@ -467,37 +726,47 @@ def main():
     # sites
     sub.add_parser("sites", help="List your Search Console sites")
     sp_set = sub.add_parser("set-site", help="Set default site for this project")
-    sp_set.add_argument("url")
+    sp_set.add_argument("url", type=_site_argument)
 
     # sitemap
     sm = sub.add_parser("sitemap", help="Sitemap management")
     sm_sub = sm.add_subparsers(dest="subcommand")
     _add_site_flag(sm_sub.add_parser("list", help="List submitted sitemaps"))
     p = sm_sub.add_parser("submit", help="Submit a sitemap")
-    p.add_argument("url")
+    p.add_argument("url", type=_http_url_argument)
     _add_site_flag(p)
     p = sm_sub.add_parser("delete", help="Delete a sitemap")
-    p.add_argument("url")
+    p.add_argument("url", type=_http_url_argument)
     _add_site_flag(p)
     p = sm_sub.add_parser("status", help="Get sitemap status details")
-    p.add_argument("url")
+    p.add_argument("url", type=_http_url_argument)
     _add_site_flag(p)
 
     # index
     idx = sub.add_parser("index", help="URL inspection & indexing")
     idx_sub = idx.add_subparsers(dest="subcommand")
     p = idx_sub.add_parser("check", help="Inspect a single URL")
-    p.add_argument("url")
+    p.add_argument("url", type=_http_url_argument)
     _add_site_flag(p)
     p = idx_sub.add_parser("bulk", help="Bulk-check URLs from sitemaps")
     _add_site_flag(p)
-    p.add_argument("--sitemap", help="Sitemap URL to extract URLs from")
+    p.add_argument(
+        "--sitemap",
+        type=_http_url_argument,
+        help="Sitemap URL to extract URLs from",
+    )
+    p.add_argument(
+        "--max-urls",
+        type=_bulk_limit_argument,
+        default=DEFAULT_INSPECTION_URLS,
+        help=f"Maximum URLs to inspect (default: {DEFAULT_INSPECTION_URLS:,})",
+    )
 
     # analytics
     ana = sub.add_parser("analytics", help="Search performance analytics")
     _add_site_flag(ana)
-    ana.add_argument("--start", help="Start date (YYYY-MM-DD)")
-    ana.add_argument("--end", help="End date (YYYY-MM-DD)")
+    ana.add_argument("--start", type=_date_argument, help="Start date (YYYY-MM-DD)")
+    ana.add_argument("--end", type=_date_argument, help="End date (YYYY-MM-DD)")
     ana.add_argument(
         "--dimensions",
         choices=["query", "page", "country", "device"],
@@ -543,7 +812,11 @@ def main():
 
 
 def _add_site_flag(parser):
-    parser.add_argument("--site", help="Site URL (overrides default)")
+    parser.add_argument(
+        "--site",
+        type=_site_argument,
+        help="Site URL (overrides default)",
+    )
 
 
 if __name__ == "__main__":

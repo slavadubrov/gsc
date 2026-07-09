@@ -3,62 +3,43 @@
 Google OAuth2 helper — obtain a token for the Google Search Console CLI.
 
 This script walks you through the OAuth2 flow to get a token file that
-the gsc CLI can use. It does NOT require a Google Cloud project to be set
-up ahead of time — you can pass --client-id and --client-secret directly.
+the gsc CLI can use. Create a Desktop OAuth client in Google Cloud first,
+then pass the downloaded client JSON file to both authorization steps.
 
 Usage:
-  # Interactive: provide client ID and secret, get a token
-  python scripts/auth.py --client-id XXXX.apps.googleusercontent.com --client-secret GOCSPX-XXXX
+  # Generate an authorization URL from a downloaded client JSON file
+  python scripts/auth.py --client-secret /path/to/client_secret.json --auth-url
 
-  # Or use a downloaded client_secret.json from Google Cloud Console
-  python scripts/auth.py --client-secret /path/to/client_secret.json
+  # Paste the entire localhost redirect URL after approving consent
+  python scripts/auth.py --client-secret /path/to/client_secret.json \
+      --auth-response 'http://localhost:1/?code=...&state=...'
 
   # Check if an existing token is still valid
   python scripts/auth.py --check
 
 Scopes requested:
-  https://www.googleapis.com/auth/webmasters           (manage sitemaps)
-  https://www.googleapis.com/auth/webmasters.readonly   (analytics + indexing)
+  https://www.googleapis.com/auth/webmasters  (read/write Search Console access)
 """
 
 import argparse
 import json
 import os
+import secrets
 import sys
-import warnings
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-warnings.filterwarnings("ignore")
+from gsc_storage import write_private_json
 
 SCOPES = [
     "https://www.googleapis.com/auth/webmasters",
-    "https://www.googleapis.com/auth/webmasters.readonly",
 ]
 REDIRECT_URI = "http://localhost:1"
 
 
 def _token_path():
-    return Path(os.environ.get("GSC_TOKEN_PATH", Path.cwd() / "google_token.json"))
-
-
-def _store_client_secret(client_id, client_secret):
-    """Write a minimal OAuth client config from raw values."""
-    data = {
-        "installed": {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-            "token_uri": "https://oauth2.googleapis.com/token",
-            "redirect_uris": [REDIRECT_URI],
-        }
-    }
-    path = _client_secret_path()
-    path.write_text(json.dumps(data, indent=2))
-    return path
-
-
-def _client_secret_path():
-    return Path(__file__).resolve().parent.parent / ".gsc_client_secret.json"
+    default = Path.cwd() / "google_token.json"
+    return Path(os.environ.get("GSC_TOKEN_PATH", default)).expanduser()
 
 
 def cmd_check():
@@ -67,8 +48,8 @@ def cmd_check():
         print(f"NO_TOKEN: {path} does not exist.")
         sys.exit(1)
 
-    from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
 
     try:
         creds = Credentials.from_authorized_user_file(str(path))
@@ -77,13 +58,13 @@ def cmd_check():
             sys.exit(0)
         if creds.expired and creds.refresh_token:
             creds.refresh(Request())
-            path.write_text(json.dumps(json.loads(creds.to_json()), indent=2))
+            write_private_json(path, json.loads(creds.to_json()))
             print(f"REFRESHED: {path}")
             sys.exit(0)
         print(f"INVALID: {path} — re-authentication needed.")
         sys.exit(1)
     except Exception as e:
-        print(f"ERROR: {e}")
+        print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -106,7 +87,7 @@ def cmd_auth_url(client_secret_path):
         "code_verifier": flow.code_verifier,
         "redirect_uri": REDIRECT_URI,
     }
-    _pending_path().write_text(json.dumps(pending, indent=2))
+    write_private_json(_pending_path(), pending)
     print(auth_url)
 
 
@@ -114,39 +95,68 @@ def _pending_path():
     return Path(__file__).resolve().parent.parent / ".gsc_oauth_pending.json"
 
 
-def cmd_exchange(code_or_url):
+def _client_secret_path(value):
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise ValueError(f"OAuth client file does not exist: {path}")
+    return path
+
+
+def _parse_authorization_response(response_url, expected_state):
+    """Validate the pasted loopback redirect and return its authorization code."""
+    parsed = urlparse(response_url)
+    expected = urlparse(REDIRECT_URI)
+    if (
+        parsed.scheme != expected.scheme
+        or parsed.hostname != expected.hostname
+        or parsed.port != expected.port
+        or parsed.path not in {"", "/"}
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+    ):
+        raise ValueError(f"authorization response must redirect to {REDIRECT_URI}")
+
+    parameters = parse_qs(parsed.query, keep_blank_values=True)
+    if parameters.get("error"):
+        description = parameters.get("error_description", [parameters["error"][0]])[0]
+        raise ValueError(f"Google authorization failed: {description}")
+    codes = parameters.get("code", [])
+    states = parameters.get("state", [])
+    if len(codes) != 1 or not codes[0]:
+        raise ValueError("authorization response does not contain exactly one code")
+    if len(states) != 1 or not secrets.compare_digest(states[0], expected_state):
+        raise ValueError(
+            "authorization response state does not match this OAuth session"
+        )
+    return codes[0]
+
+
+def cmd_exchange(response_url, client_secret_path):
     from google_auth_oauthlib.flow import Flow
 
-    pending = json.loads(_pending_path().read_text())
+    pending_path = _pending_path()
+    try:
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        code = _parse_authorization_response(response_url, pending["state"])
+        flow = Flow.from_client_secrets_file(
+            str(client_secret_path),
+            scopes=SCOPES,
+            redirect_uri=pending["redirect_uri"],
+            state=pending["state"],
+            code_verifier=pending["code_verifier"],
+        )
+        flow.fetch_token(code=code)
 
-    # Handle full redirect URL pasted by the user
-    code = code_or_url
-    if code_or_url.startswith("http"):
-        from urllib.parse import parse_qs, urlparse
-        params = parse_qs(urlparse(code_or_url).query)
-        code = params["code"][0]
+        creds = flow.credentials
+        token_payload = json.loads(creds.to_json())
+        token_payload["scopes"] = SCOPES
+        token_payload.setdefault("type", "authorized_user")
 
-    client_secret = _client_secret_path()
-    flow = Flow.from_client_secrets_file(
-        str(client_secret),
-        scopes=SCOPES,
-        redirect_uri=pending["redirect_uri"],
-        state=pending["state"],
-        code_verifier=pending["code_verifier"],
-    )
-
-    os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
-    flow.fetch_token(code=code)
-
-    creds = flow.credentials
-    token_payload = json.loads(creds.to_json())
-    token_payload["scopes"] = SCOPES
-    token_payload.setdefault("type", "authorized_user")
-
-    token_path = _token_path()
-    token_path.write_text(json.dumps(token_payload, indent=2))
-    _pending_path().unlink(missing_ok=True)
-    _client_secret_path().unlink(missing_ok=True)  # clean up — no longer needed
+        token_path = _token_path()
+        write_private_json(token_path, token_payload)
+    finally:
+        pending_path.unlink(missing_ok=True)
 
     print(f"OK: Token saved to {token_path}")
     print(f"Set GSC_TOKEN_PATH={token_path} or move it to your project root.")
@@ -157,47 +167,39 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--check", action="store_true", help="Check if token is valid")
     group.add_argument("--auth-url", action="store_true", help="Generate auth URL")
-    group.add_argument("--auth-code", metavar="CODE", help="Exchange auth code for token")
+    group.add_argument(
+        "--auth-response",
+        "--auth-code",
+        dest="auth_response",
+        metavar="URL",
+        help="Exchange a full localhost redirect URL for a token",
+    )
 
-    parser.add_argument("--client-id", help="Google OAuth2 client ID")
-    parser.add_argument("--client-secret", help="Google OAuth2 client secret or path to client_secret.json")
+    parser.add_argument(
+        "--client-secret",
+        metavar="PATH",
+        help="Path to a downloaded Google OAuth client JSON file",
+    )
 
     args = parser.parse_args()
-
-    # The --client-secret flag can be either a raw secret string or a file path.
-    # If it's a path to an existing file, use it directly.
-    client_secret_path = None
-    if args.client_secret:
-        p = Path(args.client_secret)
-        if p.exists():
-            client_secret_path = p
-        elif args.client_id:
-            client_secret_path = _store_client_secret(args.client_id, args.client_secret)
-        else:
-            print("ERROR: --client-secret given as raw value; --client-id is also required.")
-            sys.exit(1)
-    elif args.client_id:
-        print("ERROR: --client-id requires --client-secret.")
-        sys.exit(1)
 
     if args.check:
         cmd_check()
     elif args.auth_url:
-        if not client_secret_path:
-            # Try to find an existing client secret
-            existing = _client_secret_path()
-            if existing.exists():
-                client_secret_path = existing
-            else:
-                print("ERROR: Provide --client-secret with a path to client_secret.json")
-                print("  Or pass --client-id and --client-secret directly.")
-                sys.exit(1)
-        cmd_auth_url(client_secret_path)
-    elif args.auth_code:
-        if not _client_secret_path().exists():
-            print("ERROR: Run --auth-url first to set up the OAuth session.")
+        if not args.client_secret:
+            parser.error("--auth-url requires --client-secret PATH")
+        try:
+            cmd_auth_url(_client_secret_path(args.client_secret))
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.auth_response:
+        if not args.client_secret:
+            parser.error("--auth-response requires --client-secret PATH")
+        try:
+            cmd_exchange(args.auth_response, _client_secret_path(args.client_secret))
+        except (OSError, ValueError) as error:
+            print(f"ERROR: {error}", file=sys.stderr)
             sys.exit(1)
-        cmd_exchange(args.auth_code)
 
 
 if __name__ == "__main__":
