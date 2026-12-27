@@ -7,6 +7,19 @@ from urllib.parse import urlparse
 import gsc
 
 
+class AnalyticsTests(unittest.TestCase):
+    def test_positive_limit_before_auth(self):
+        for command in ["analytics", "queries"]:
+            for limit in ["0", "-1"]:
+                with (
+                    patch("sys.argv", ["gsc", command, "--limit", limit]),
+                    patch("sys.stderr"),
+                    self.assertRaises(SystemExit) as exc,
+                ):
+                    gsc.main()
+                self.assertEqual(exc.exception.code, 2)
+
+
 class SitemapSafetyTests(unittest.TestCase):
     def test_rejects_non_public_sitemap_host(self):
         addresses = [
