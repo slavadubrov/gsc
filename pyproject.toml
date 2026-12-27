@@ -22,7 +22,7 @@ gsc = "gsc:main"
 gsc-auth = "scripts.auth:main"
 
 [dependency-groups]
-dev = ["ruff>=0.6.0"]
+dev = ["pyrefly", "skylos", "ruff>=0.6.0"]
 
 [tool.setuptools]
 py-modules = ["gsc", "gsc_storage"]
@@ -36,3 +36,6 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
+
+[tool.uv]
+exclude-newer = "7 days"

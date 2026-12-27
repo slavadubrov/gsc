@@ -135,12 +135,19 @@ def _date_argument(value):
     return value
 
 
-def _bulk_limit_argument(value):
+def _positive_limit(value):
     try:
         limit = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("limit must be a positive integer") from error
-    if not 1 <= limit <= MAX_INSPECTION_URLS:
+    if limit <= 0:
+        raise argparse.ArgumentTypeError("limit must be a positive integer")
+    return limit
+
+
+def _bulk_limit_argument(value):
+    limit = _positive_limit(value)
+    if limit > MAX_INSPECTION_URLS:
         raise argparse.ArgumentTypeError(
             f"limit must be between 1 and {MAX_INSPECTION_URLS:,}"
         )
@@ -771,13 +778,13 @@ def main():
         "--dimensions",
         choices=["query", "page", "country", "device"],
     )
-    ana.add_argument("--limit", type=int, default=10)
+    ana.add_argument("--limit", type=_positive_limit, default=10)
     ana.add_argument("--json", action="store_true", help="Raw JSON output")
 
     for name in ("queries", "pages", "countries", "devices"):
         p = sub.add_parser(name, help=f"Top {name}")
         _add_site_flag(p)
-        p.add_argument("--limit", type=int, default=10)
+        p.add_argument("--limit", type=_positive_limit, default=10)
 
     args = parser.parse_args()
 

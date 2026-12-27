@@ -1,5 +1,14 @@
 # gsc — Google Search Console CLI
 
+![Inspect a site in Google Search Console. Authorized site, cli command, results.](docs/workflow.svg)
+
+With [uv](https://docs.astral.sh/uv/) and Make, run these commands from the repository root. Python 3.14 is the default.
+
+```sh
+make setup
+uv run --locked gsc --help
+```
+
 `gsc` manages Search Console sitemaps, URL inspection, and search analytics from a terminal. It is a local, single-user tool: its OAuth token grants access to the Search Console properties that you authorize.
 
 ## Install
