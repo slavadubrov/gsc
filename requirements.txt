@@ -1,2 +1,0 @@
-# Compatibility installation path. Dependencies and console scripts live in pyproject.toml.
--e .
