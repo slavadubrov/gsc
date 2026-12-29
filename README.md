@@ -1,120 +1,114 @@
-# gsc — Google Search Console CLI
+# gsc
 
-![Inspect a site in Google Search Console. Authorized site, cli command, results.](docs/workflow.svg)
+Google Search Console from the terminal: check which of your pages Google has indexed, manage sitemaps, print search
+statistics.
 
-With [uv](https://docs.astral.sh/uv/) and Make, run these commands from the repository root. Python 3.14 is the default.
+The web page of Search Console inspects one address at a time. `gsc index bulk` inspects all pages of your sitemaps and
+prints Google's reason for every page that is not indexed.
 
-```sh
-make setup
-uv run --locked gsc --help
-```
-
-`gsc` manages Search Console sitemaps, URL inspection, and search analytics from a terminal. It is a local, single-user tool: its OAuth token grants access to the Search Console properties that you authorize.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/index-bulk.dark.svg">
+  <img alt="Two sitemaps with five pages go to Google's URL Inspection; three pages are indexed, two are not, each with a reason" src="docs/diagrams/index-bulk.svg" width="840">
+</picture>
 
 ## Install
 
-Python 3.10+ is required. The recommended workflow uses [uv](https://docs.astral.sh/uv/):
+You need [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/slavadubrov/gsc.git
-cd gsc
-uv sync --group dev
+uv tool install git+https://github.com/slavadubrov/gsc
 ```
 
-Run commands through the managed environment:
+This installs two commands, `gsc` and `gsc-auth`, on Python 3.12 or newer.
 
-```bash
-uv run gsc --help
-uv run gsc-auth --help
-```
+## Sign in
 
-For a conventional `pip` installation that creates the same `gsc` and `gsc-auth` commands, run `python -m pip install -e .`.
+`gsc` talks to Google directly, so you use your own OAuth client.
 
-## Authenticate
-
-1. In Google Cloud, enable the Search Console API and create a **Desktop app** OAuth client. Download its JSON file.
-2. Generate an authorization URL. Keep the terminal open and do not commit the downloaded JSON or generated token.
+1. In [Google Cloud](https://console.cloud.google.com/), enable the *Google Search Console API* and create an OAuth client of
+   the type *Desktop app*. Save its JSON file as `client_secret.json` in the current folder.
+2. Print the address of the consent page and open it in a browser:
 
    ```bash
-   uv run gsc-auth --client-secret ~/Downloads/client_secret.json --auth-url
+   gsc-auth --auth-url
    ```
 
-3. Open the printed URL, approve the consent screen, and paste the complete `http://localhost:1/?code=...&state=...` URL back to the helper:
+3. Approve. The browser then shows an error, because nothing answers at `localhost:1`. Copy the complete address of that page:
 
    ```bash
-   uv run gsc-auth --client-secret ~/Downloads/client_secret.json \
-     --auth-response 'http://localhost:1/?code=...&state=...'
+   gsc-auth --auth-response 'http://localhost:1/?code=...&state=...'
    ```
 
-The token is saved to `./google_token.json` with owner-only permissions on POSIX systems. To store it elsewhere, set `GSC_TOKEN_PATH` before either command.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/sign-in.dark.svg">
+  <img alt="The browser ends on a page that does not load; its address goes into the second command, which writes google_token.json" src="docs/diagrams/sign-in.svg" width="840">
+</picture>
 
-The helper requests the read/write `webmasters` scope because sitemap submission and deletion require it. Google documents the Search Console scopes and the OAuth flow in its [authorization guide](https://developers.google.com/webmaster-tools/v1/how-tos/authorizing) and [desktop-app OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
+`gsc-auth --check` tells you whether the token works. While the consent screen of your Google Cloud project has the status
+"Testing", Google [ends the access after 7 days](https://developers.google.com/identity/protocols/oauth2#expiration) and you
+sign in again. The token can read and write, because `sitemap submit` and `sitemap delete` need that. Treat it like a
+password.
 
-## Select a property
+## Use it
 
-The CLI never guesses which Search Console property to use. Save a project-local default:
-
-```bash
-uv run gsc set-site https://your-site.com/
-```
-
-Or pass `--site` for an individual command. URL-prefix properties must be absolute HTTP(S) URLs; domain properties use `sc-domain:example.com`.
-
-```bash
-uv run gsc sitemap list --site https://your-site.com/
-```
-
-## Commands
+Save your site once, then leave out `--site`:
 
 ```bash
-# Properties
-uv run gsc sites
-uv run gsc set-site https://your-site.com/
-
-# Sitemaps
-uv run gsc sitemap list
-uv run gsc sitemap submit https://your-site.com/sitemap.xml
-uv run gsc sitemap delete https://your-site.com/sitemap.xml
-uv run gsc sitemap status https://your-site.com/sitemap.xml
-
-# URL inspection
-uv run gsc index check https://your-site.com/some-page/
-uv run gsc index bulk --sitemap https://your-site.com/sitemap.xml
-uv run gsc index bulk --max-urls 500
-
-# Search analytics
-uv run gsc queries --limit 20
-uv run gsc pages --limit 20
-uv run gsc countries --limit 20
-uv run gsc devices --limit 20
-uv run gsc analytics --dimensions query --start 2026-01-01 --end 2026-06-30 --limit 50
-uv run gsc analytics --dimensions page --json
+gsc set-site https://example.com/      # or sc-domain:example.com
+gsc index bulk
 ```
 
-Analytics defaults to the most recent available 28-day window.
+```text
+Checking 5 URLs...
 
-## Configuration
+✓ Indexed (3):
+  https://example.com/
+  https://example.com/about/
+  https://example.com/blog/
 
-Settings resolve in this order (first configured value wins):
+⚠ Not indexed (2):
+  Crawled - currently not indexed: https://example.com/blog/old-post/
+  Not found (404): https://example.com/blog/draft/
+```
 
-| Setting | CLI flag | Environment variable | Local file | User config file |
-| --- | --- | --- | --- | --- |
-| Token path | `--token` | `GSC_TOKEN_PATH` | `./google_token.json` | `~/.config/gsc/google_token.json` |
-| Site URL | `--site` | `GSC_SITE` | `./gsc-site` | — |
+| Command | Result |
+| --- | --- |
+| `gsc index bulk` | all pages of all registered sitemaps; `--sitemap URL` reads one file, `--max-urls N` stops earlier |
+| `gsc index check URL` | one page: state, last crawl, robots.txt, canonical address |
+| `gsc sitemap list` | submitted sitemaps with page counts, warnings and errors |
+| `gsc sitemap submit URL` | submits a sitemap; `delete URL` removes it, `status URL` prints its details |
+| `gsc queries` | the top 10 queries of the last 28 days; also `pages`, `countries`, `devices`; `--limit N` prints more |
+| `gsc analytics` | any period, for example `--dimensions page --start 2026-01-01 --end 2026-06-30`; `--json` prints Google's answer |
+| `gsc sites` | the sites of your account |
 
-`google_token.json`, temporary OAuth state, and `gsc-site` are ignored by Git. Treat the token as a password: do not send it in chat, include it in backups without encryption, or run the CLI from an untrusted project directory.
+For scripts: the exit code is 0 for success, 1 if Google or a sitemap answers with an error, and 2 for a wrong option.
 
-## Bulk sitemap safety
+## Settings
 
-`gsc index bulk` only fetches public HTTP(S) sitemap documents. It rejects private or loopback destinations and unsafe redirects, uses a defensive XML parser, and limits each run to a maximum sitemap nesting depth, document count, response size, and URL count. The default inspection limit is 1,000 URLs; `--max-urls` can raise it up to 10,000.
+The first value that exists is used. Both options work before and after the command.
+
+| Setting | Option | Variable | File |
+| --- | --- | --- | --- |
+| Site | `--site` | `GSC_SITE` | `./gsc-site`, written by `gsc set-site` |
+| Token | `--token` | `GSC_TOKEN_PATH` | `./google_token.json`, then `~/.config/gsc/google_token.json` |
+
+## Limits
+
+- Google allows [2,000 inspections](https://developers.google.com/webmaster-tools/limits) for one site and day. When they are
+  used up, the command stops and says how many pages are left.
+- There is half a second between two inspections. 1,000 pages take at least 8 minutes.
+- `gsc` downloads the sitemaps itself. It accepts only public addresses, follows 3 redirects, and reads at most 50 files of
+  5 MiB in 3 levels. It does not read compressed sitemaps (`.xml.gz`).
+- Google inspects only pages of sites that you have verified in Search Console.
 
 ## Development
 
 ```bash
-uv run ruff check .
-uv run python -m unittest discover -s tests -v
+git clone https://github.com/slavadubrov/gsc && cd gsc
+make setup
+uv run gsc --help
 ```
 
-## License
+`make check` runs Ruff, Pyrefly, Skylos and the tests, which need no Google account. `make help` lists every target.
 
-MIT — see [LICENSE](LICENSE).
+License: [MIT](LICENSE).
